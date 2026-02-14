@@ -1,0 +1,396 @@
+---
+title: "Cancer_Drug_Targets"
+author: "s225031"
+format: html
+editor: visual
+---
+
+# Finding Cancer Drug Targets
+
+### Introduction
+
+The study researched included a micro array of 20.000 genes, from 20 people, 10 healthy, 10 cancer patients along with information if the gene was mutated or not. We will try to find possible drug targets using, information about the surrounding network of select Genes, based on dysregulation and mutation.
+
+### Libraries
+
+```{r}
+#| message: false
+#| warning: false
+
+library("DiscoNet")
+library("tidyverse")
+library("igraph")
+library("ggraph")
+library("patchwork")
+library("msigdbr")
+library("fgsea")
+```
+
+### data import
+
+```{r}
+load("./Data/cancer_data.Rdata")
+```
+
+### General expression overview
+
+first we want to look at the means of the expression of the genes across control and cases. from this we can then get a general picture of the regulation of each gene, and combining that with also calculating the log2 fold change, we can see how the case is regulated in contrast to the control. One thing to keep in mind here is that avereging is somewhat crude, and could be affected by potential outliers
+
+```{r}
+
+# Giving the gene column a header
+expression <- rownames_to_column(expression, var = "Gene")
+mutation <- rownames_to_column(mutation, var = "Gene")
+
+#Collecting the mean of the control vs cases, with the log fold change
+wrangled_expression <- expression |>
+  mutate(
+    controls = rowMeans(across(starts_with("control"))),
+    cases = rowMeans(across(starts_with("case"))),
+    logFC = log2(cases/controls)) |>
+  select(Gene, controls,cases, logFC)
+
+wrangled_expression |>
+  head(10)
+```
+
+### Filtering bases on mutation data
+
+We want to keep all mutated genes still, since they might not be differentially regulated, but could have had changed that, made them capable of changing the regulation of other genes, they might be in a network with. but we need to consider what percentage of cases needs to have mutation on the same gene. we start from 1.
+
+```{r}
+
+mutated_genes <- wrangled_expression |>
+  left_join(mutation, by = "Gene") |>
+  rowwise() |>
+  filter(any(c_across(starts_with("case")) == TRUE)) |>
+  ungroup()
+
+mutated_genes
+```
+
+We find 4 genes, that contains mutations.
+
+### Filtering based on regulation data
+
+Next we want to filter our results, as to just look at the general up/down regulated, we do this assuming everything below -1 is down-regulated from control and everything above 1 is up-regulated from control.
+
+```{r}
+
+diff_expr_data <- wrangled_expression |>
+  filter(logFC < -1 | logFC > 1)
+
+diff_expr_data
+```
+
+Here we find only 18 genes that has been all up-regulated, with about logFC=1.7. None was down-regulated below -1
+
+### Collecting the tables
+
+Now we want to create a collected table of our samples and also check for potential crossover in our findings. also make sure we haven't missed any mutations, so we join once again, and this time make a column for mutation status.
+
+```{r}
+
+combined_genes <- bind_rows(mutated_genes, diff_expr_data) |>
+  distinct(Gene, .keep_all = TRUE) |>
+  left_join(mutation, by = "Gene") |>  # Join mutation info
+  rowwise() |>
+  mutate(mutated = if_else(any(c_across(starts_with("case")) == 1, na.rm = TRUE), 1, 0)) |>
+  ungroup() |>
+  select(Gene, controls, cases, logFC, mutated)
+
+combined_genes
+```
+
+We are now left with 22 seeds to investigate.
+
+### Finding networks with our seeds
+
+We would like to now, pull the surrounding network for our target genes(seeds). we will do this by using the virtual_pulldown.
+
+```{r}
+
+# Pull our list of genes
+seeds <- pull(combined_genes, Gene)
+
+network <- virtual_pulldown(seed_nodes = seeds, database = ppi_db, id_type = "hgnc", zs_confidence_score = 0.156)
+```
+
+### Relevance filtering our network
+
+To not include redundant networks we would like to test different relevance filters.
+
+```{r}
+
+interactions <- data.frame(network$network)
+node_attributes <- data.frame(network$node_attributes)
+node_attributes <- merge(
+  x = node_attributes, 
+  y = combined_genes, 
+  by.x = "nodes", 
+  by.y = "Gene", 
+  all.x = TRUE
+) # We include information about our genes in the node attributes
+
+g <- graph_from_data_frame(interactions, directed = FALSE, vertices = node_attributes)
+
+g1 <- relevance_filtering(g, 0.0)
+g2 <- relevance_filtering(g, 0.5)
+g3 <- relevance_filtering(g, 0.8)
+
+print(paste("Nodes in 0.0: ", vcount(g1), " Nodes in 0.5: ", vcount(g2), " Nodes in 0.8: ", vcount(g3)))
+print(paste("Edges in 0.0: ", ecount(g1), " Edges in 0.5: ", ecount(g2), " Edges in 0.8: ", ecount(g3)))
+```
+
+we see here the amount of nodes we get by filtering. We want to not include to much, but also not to strict, which can cause us to loose relevant nodes. so we pick 0.5 relevance score to go with (g2).
+
+### Visualizing network
+
+We would like to take a look at the entire network we have chosen, to get an overlook of our data.
+
+```{r}
+#| warning: false
+
+ggraph(g2) +
+  geom_edge_link() +
+  geom_node_point(aes(colour = logFC, shape = as.factor(mutated)), size = 3) +
+  ggtitle("0.5 Cutoff") +
+  scale_color_gradient2(low = "blue", mid = "green", high = "red")
+```
+
+On the graph, we can see our genes are part of potential communities, while others seems to be outliers. it is even possible to see some of our genes being potential hubs. But further investigation is needed
+
+### Communities investigation
+
+Using MCODE we can by the haircut method, find the potential communities in our data.
+
+```{r}
+communities <- community_detection(g2, algorithm = "mcode", D = 0.05, haircut = TRUE, fluff = FALSE, fdt = 0.8, loops = FALSE)
+
+lapply(communities[[1]], function(x) paste("nodes:", vcount(x), "edges:", ecount(x)))
+```
+
+Based on theory we know that protein complexes usually has no more than 30-40 nodes. this means that we can exclude community 1, from our investigation.
+
+### Function to inspect general communies:
+
+```{r}
+analyze_community <- function(community_number, alph) {
+  # Run pathway enrichment analysis for the given community number
+  pathways <- fora(
+    pathways = BP_list,
+    genes = V(communities$communities[[community_number]])$name,  # Dynamically select community
+    universe = pull(expression, Gene)
+  ) |>
+    arrange(padj) |>
+    filter(padj < alph)  # Filter based on user-specified alpha level
+  
+  # Combine with logFC and mutated information
+  pathways_joined <- pathways |>
+    unnest(overlapGenes) |>                      
+    rename(Gene = overlapGenes) |>           
+    left_join(combined_genes, by = "Gene") |> 
+    group_by(pathway, padj) |>   # Include padj in grouping to preserve its value
+    summarize(
+      genes_in_pathway = paste0(unique(Gene), collapse = ", "),
+      combined_genes_only = paste0(unique(Gene[!is.na(logFC)]), collapse = ", "),
+      logFC_values = paste0(na.omit(round(logFC, 2)), collapse = ", "),
+      mutated_genes = sum(mutated == 1, na.rm = TRUE),
+      adj_pval = unique(padj)   # Include the adjusted p-value
+    ) |>
+    select(pathway, genes_in_pathway, combined_genes_only, logFC_values, mutated_genes, adj_pval) |>
+    arrange(adj_pval)  # Sort by adjusted p-value
+
+  
+  return(pathways_joined)
+}
+```
+
+### Community(2) potential pathways
+
+```{r}
+#| warning: false
+
+# We pull al the proteins accosiated with biological processes from humans
+BP_df = msigdbr(species = "human", category = "C5", subcategory = "BP")
+# We create a list where each gene is divided into list of its functional group
+BP_list = split(x = BP_df$gene_symbol, f = BP_df$gs_name)
+
+pathways_2_joined <- analyze_community(2, 0.05)
+
+head(pathways_2_joined, 10)
+```
+
+These pathways are largly a part of DNA repair. here we see a lot of our seed genes are a part of. This community has been greatly affected, since we see 2 mutated genes and 4 up-regulated genes in it. This makes it an excellent drug target. the mutated genes in the community is NBN and RAD51, while ATM, BRCA1, BRCA2, BRIP1 and PALB2 are the up-regulated
+
+### Community(3) potential pathways
+
+```{r}
+#| warning: false
+
+pathways_3_joined <- analyze_community(3, 0.05)
+
+head(pathways_3_joined, 10)
+```
+
+This community involved in growth factors signaling pathways which allows it to have a sustaining proliferation. We also see the seed gene FGFR2 is a part of it and that it is up-regulated, leading one to concluded that it will lead to increased proliferation. This makes it a good drug target.
+
+### Community(4) potential pathways
+
+With now our search limited to 5 communities, we can start to look at the biological processes, these are involved with. We take one community at a time.
+
+```{r}
+#| warning: false
+
+pathways_4_joined <- analyze_community(4, 0.05)
+
+head(pathways_4_joined, 10)
+```
+
+Community 4, came from the seed TP53, that was differentially up-regulated. This pathway seems to involve DNA repair. TP53 is specifically involved with promoting NHEJ repair. One could hypothesize that this gene is up-regulated because the patients are exposed to chemotherapy. this would increase the bodies need to repair its DNA. It could also be attributed to cancer cells mutating to increase their survival chance against chemotherapy, but as no mutation is seen on TP53 in our samples, it is not very plausible.
+
+### Community(5) potential pathways
+
+```{r}
+#| warning: false
+
+pathways_5_joined <- analyze_community(5, 0.05)
+
+head(pathways_5_joined, 10)
+```
+
+Here we find the same as before, a pathway involved with DNA_repair, but also a lot of signaling, which is needed during DNA_repair, to stop proliferation when the DNA has been damaged. This is exactly what our gene **CHEK2** (Checkpoint Kinase 2) does. it is a checkpoint that when up-regulated, halts the cell-cycle and promotes DNA repair. As before no mutation is seen in this gene, so the up-regulation, could also be caused by chemotherapy, more information is needed.
+
+### Community(6) potential pathways
+
+```{r}
+#| warning: false
+
+pathways_6_joined <- analyze_community(6, 0.05)
+
+head(pathways_6_joined, 10)
+```
+
+We find in this communtiy pathways involved with the meiosis cell cycle, specifically STAG3 is involved with holding sister chromtids together, if we found up-regulation here, one could suspect that the cancer has mutated to proliferate using meiosis, but the data was not a part of the combined genes. This means we have no information about the logFC or the mutation status, therfore we check to see if we filtered this data out from out dataset.
+
+```{r}
+# creatin list
+gene_list <- pathways_6_joined |>
+  pull(genes_in_pathway) |>
+  strsplit(split = ",") |>
+  unlist()
+
+expression |>
+  filter(Gene %in% gene_list) |>
+  mutate(
+    controls = rowMeans(across(starts_with("control"))),
+    cases = rowMeans(across(starts_with("case"))),
+    logFC = log2(cases/controls)) |>
+  select(Gene, controls,cases, logFC)
+```
+
+our findings here are that the STAG3 was a part of the micro array, but was filtered out due to it not being mutated nor significantly differentially regulated. This pathway would therefore not be relevant to look at.
+
+### Community(7) potential pathways
+
+```{r}
+#| warning: false
+
+pathways_7_joined <- analyze_community(7, 0.2)
+
+head(pathways_7_joined, 10)
+
+
+```
+
+This pathway has some interesting hallmarks, such as negative mTOR signaling, that actually helps supress tumors, also some metabolism pathways are seen, mostly positive regulation of it. Increased cellular metabolism is a hallmark of cancer, since the cancer cells need a lot of energy, and it is seen, that the seed gene involved in this pathway is upregulated which fits with cancer behavior. although it has to be considered that the adj_pval in this community showed poor correlation. Therefore all assumptions from this community has to be considered. Also no mutation was shown on the seed gene STK11, but other mutation in the community or else where that was not a part of the micro array may be present.
+
+### Community(8) potential pathways
+
+```{r}
+#| warning: false
+
+pathways_8_joined <- analyze_community(8, 1)
+
+head(pathways_8_joined, 10)
+```
+
+no conclusions should be drawn from community 8 since no pathways showed significance to it.
+
+### Visualization of the communites of interest
+
+now that we have filtered possible communites we would like to view the configuration of them.
+
+```{r}
+
+p2 <- ggraph(communities[[1]][[2]], layout = "kk") +
+  geom_node_point(aes(colour = logFC), size = 4) +
+  geom_node_text(aes(label = name)) +
+  geom_edge_link() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red") +
+  ggtitle("Community 2 DNA repair")
+
+p3 <- ggraph(communities[[1]][[3]], layout = "kk") +
+  geom_node_point(aes(colour = logFC), size = 4) +
+  geom_node_text(aes(label = name)) +
+  geom_edge_link() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red") +
+  ggtitle("Community 3 Sustaining Proliferative Signaling")
+
+p4 <- ggraph(communities[[1]][[4]], layout = "kk") +
+  geom_node_point(aes(colour = logFC), size = 4) +
+  geom_node_text(aes(label = name)) +
+  geom_edge_link() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red") +
+  ggtitle("Community 4 DNA Repair")
+
+p5 <- ggraph(communities[[1]][[5]], layout = "kk") +
+  geom_node_point(aes(colour = logFC), size = 4) +
+  geom_node_text(aes(label = name)) +
+  geom_edge_link() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red") +
+  ggtitle("Community 5 DNA Repair")
+
+p6 <- ggraph(communities[[1]][[6]], layout = "kk") +
+  geom_node_point(aes(colour = logFC), size = 4) +
+  geom_node_text(aes(label = name)) +
+  geom_edge_link() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red") +
+  ggtitle("Community 6 Meiosis Cell Cycle")
+
+p7 <- ggraph(communities[[1]][[7]], layout = "kk") +
+  geom_node_point(aes(colour = logFC), size = 4) +
+  geom_node_text(aes(label = name)) +
+  geom_edge_link() +
+  scale_color_gradient2(low = "blue", mid = "white", high = "red") +
+  ggtitle("Community 7 Deregulation of Metabolism")
+
+# Combine the four plots vertically with spacing
+(p2 + p3) / (p4 + p5) / (p6 +p7)
+```
+
+### Investigation of mutated genes
+
+We will look at the rest of the mutated genes that where not a part of a community
+
+-   MRE11A: DNA repair, Genome instability and mutation <https://www.uniprot.org/uniprotkb/P49959/entry>
+
+-   TERT: Telemore lengthening, cell immortality <https://www.uniprot.org/uniprotkb/O14746/entry>
+
+We will look at the logFC of these to see if they where close to be added.
+
+```{r}
+mutated_genes
+```
+
+non of these showed a significant differential logFC change, this still doesn't change their potentiality as drug targets. The mutation could be interfering with their normal function. The MRE11A dysfunction could lead to genome instability and allow it to mutate and gain other hallmarks of cancer. While the TERT telemore lengthening could lead to replicative immortality. making them both possible drug targets. but since they are not dysregulated, one has to assumed that their mutation has repressed or increased its functions.
+
+### Conclusion
+
+The most interesting drug targets we find in community 2 and 3, along with mutated MRE11A and TERT.
+
+A inhibition in community 2 of ATM, BRCA1, BRCA2, BRIP1 and PALB2, could lead to the chemotherapy being more damaging on the healthy tissue as well, But if the chemo is targeted enough it could be a good target. specifically if one inhibits ATM which is a DNA damage response protein, one could sensitize the cancer cells to DNA damage.
+
+Another good target could be the FGFR2 from community 3. This was involved in promoting growth. Therefore a drug that inhibits this, could lead to the cancer cells being unable to proliferate.
+
+The mutated TERT, that was involved with telemore lengthening could also be a good drug target. Since inhibition of this could disable the cancer cells immortality. Not enough information about the changed function is given, so this would be a good research followup to look into. if the function had changed so TERT was overactive, then it would be a good drug target.
